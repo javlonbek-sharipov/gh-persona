@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,6 +31,10 @@ const fakeGH = `#!/bin/sh
 if [ "$1 $2" = "auth token" ]; then
   case "$6" in alice|alice-work) echo "tok-$6"; exit 0;; esac
   exit 1
+fi
+if [ "$1 $2 $3" = "auth status --hostname" ]; then
+  echo '{"hosts":{"github.com":[{"login":"alice","active":true,"gitProtocol":"ssh"},{"login":"alice-work","active":false,"gitProtocol":"https"}]}}'
+  exit 0
 fi
 if [ "$1" = api ]; then echo "${GH_TOKEN#tok-}"; exit 0; fi
 echo "gh token=$GH_TOKEN args=$*"
@@ -162,6 +167,9 @@ func TestSigning(t *testing.T) {
 	if strings.Contains(c, "SIGNATURE") {
 		t.Error("signed with another persona's key")
 	}
+	b.ok(f, binary, "pin", "work")
+	b.ok(f, "git", "commit", "-q", "--allow-empty", "-m", "signed")
+	b.ok(f, "git", "verify-commit", "HEAD")
 	b.ok(f, binary, "unpin")
 	if got := b.ok(f, "git", "config", "user.email"); got != "alice@acme" {
 		t.Errorf("unpin left the identity behind: %s", got)
@@ -317,4 +325,118 @@ func TestStatusOutsideRepo(t *testing.T) {
 	if strings.Contains(out, "warning") {
 		t.Errorf("false warning outside a repository:\n%s", out)
 	}
+}
+
+func TestStatusJSON(t *testing.T) {
+	b := newBox(t)
+	d := b.repo("json", "https://alice:secret@github.com/acme/r.git")
+	var report statusReport
+	out := b.ok(d, binary, "status", "--json")
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("invalid status JSON: %v\n%s", err, out)
+	}
+	if report.Persona != "work" || report.Commit == nil || !report.Commit.Signed || !report.Signing.Enabled {
+		t.Errorf("unexpected report: %+v", report)
+	}
+	if len(report.Remotes) != 1 || report.Remotes[0].Persona != "work" {
+		t.Errorf("unexpected remotes: %+v", report.Remotes)
+	}
+	if strings.Contains(out, "secret") || !strings.Contains(out, "alice@github.com") {
+		t.Errorf("remote credentials not redacted: %s", out)
+	}
+	want(t, b.ok(d, binary, "status", "--verbose"), "signers ")
+}
+
+func TestExec(t *testing.T) {
+	b := newBox(t)
+	d := b.repo("exec", "git@github.com:acme/r.git")
+	b.ok(d, binary, "exec", "personal", "--", "git", "commit", "-q", "--allow-empty", "-m", "personal")
+	commit := b.ok(d, "git", "cat-file", "commit", "HEAD")
+	want(t, commit, "alice@home")
+	if strings.Contains(commit, "SIGNATURE") {
+		t.Error("exec used another persona's signing key")
+	}
+	want(t, b.ok(b.home, binary, "exec", "work", "--", "gh", "pr", "list"), "token=tok-alice-work")
+	b.ok(d, binary, "exec", "work", "--", "git", "commit", "-q", "--allow-empty", "-m", "work")
+	b.ok(d, "git", "verify-commit", "HEAD")
+}
+
+func TestSignTest(t *testing.T) {
+	b := newBox(t)
+	d := b.repo("sign-test", "git@github.com:acme/r.git")
+	out := b.ok(d, binary, "sign-test", "work")
+	want(t, out, "created and verified a SSH-signed temporary commit")
+	if _, err := b.run(d, "git", "rev-parse", "HEAD"); err == nil {
+		t.Error("sign-test created a commit in the current repository")
+	}
+	if out, err := b.run(d, "", binary, "sign-test", "personal"); err == nil {
+		t.Errorf("unsigned persona should fail: %s", out)
+	}
+}
+
+func TestCloneAndAdopt(t *testing.T) {
+	b := newBox(t)
+	upstream := b.repo("upstream", "")
+	b.ok(upstream, "git", "config", "user.name", "Alice")
+	b.ok(upstream, "git", "config", "user.email", "alice@home")
+	b.ok(upstream, "git", "commit", "-q", "--allow-empty", "-m", "initial")
+	b.ok(upstream, "git", "remote", "add", "origin", "https://github.com/acme/upstream.git")
+	b.ok(b.home, binary, "clone", upstream, "cloned", "--as", "work")
+	cloned := filepath.Join(b.home, "cloned")
+	if got := b.ok(cloned, "git", "config", "--local", "persona.pin"); got != "work" {
+		t.Errorf("clone did not pin the repository: %s", got)
+	}
+	if got := b.ok(cloned, "git", "config", "user.email"); got != "alice@acme" {
+		t.Errorf("clone did not install identity: %s", got)
+	}
+
+	b.ok(b.home, binary, "adopt", upstream, "--as", "work")
+	if got := b.ok(upstream, "git", "config", "--local", "persona.pin"); got != "work" {
+		t.Errorf("adopt did not pin the repository: %s", got)
+	}
+	if got := b.ok(upstream, "git", "config", "user.email"); got != "alice@acme" {
+		t.Errorf("adopt did not install identity: %s", got)
+	}
+
+	// A local clone uses the same pin-on-success path as a GitHub clone. Run the
+	// clone command's pin operation against it and verify the resulting identity.
+	localClone := filepath.Join(b.home, "local-clone")
+	b.ok(b.home, "git", "clone", "-q", upstream, localClone)
+	b.ok(b.home, binary, "adopt", localClone, "--as", "personal")
+	if got := b.ok(localClone, "git", "config", "user.email"); got != "alice@home" {
+		t.Errorf("adopted clone identity: %s", got)
+	}
+}
+
+func TestDoctorAll(t *testing.T) {
+	b := newBox(t)
+	good := b.repo("scan/good", "git@github.com:acme/r.git")
+	_ = good
+	bad := b.repo("scan/bad", "git@github.com:acme/r.git")
+	b.ok(bad, "git", "config", "user.email", "wrong@example.com")
+	out, err := b.run(b.home, "", binary, "doctor", "--all", "scan")
+	if err == nil {
+		t.Errorf("doctor --all missed a wrong identity: %s", out)
+	}
+	want(t, out, "FAIL  "+bad)
+	want(t, out, "ok    "+b.home+"/scan/good")
+	b.ok(bad, binary, "pin", "work")
+	want(t, b.ok(b.home, binary, "doctor", "--all", "scan"), "Checked 2 repositories")
+}
+
+func TestInit(t *testing.T) {
+	t.Parallel()
+	home := realPath(t.TempDir())
+	b := &box{t: t, home: home}
+	b.env = []string{
+		"HOME=" + home, "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0",
+		"PATH=" + home + "/.local/share/gh-persona/bin:" + home + "/fake:" + os.Getenv("PATH"),
+	}
+	b.write("fake/gh", fakeGH, 0o755)
+	b.write("fake/ssh", fakeSSH, 0o755)
+	b.write(".gitconfig", "[init]\n\tdefaultBranch = main\n", 0o644)
+	out := b.ok(home, binary, "init", "--yes", "--offline")
+	want(t, out, "Added alice (alice@users.noreply.github.com)")
+	want(t, out, "Added alice-work")
+	want(t, b.ok(home, binary, "list"), "alice-work")
 }

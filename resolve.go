@@ -20,6 +20,7 @@ type Match struct {
 // Repo describes the git repository around the current directory, if any.
 type Repo struct {
 	GitDir  string // empty outside a repository
+	Root    string // working tree, or bare repository directory
 	Pin     string
 	Remotes []Remote
 }
@@ -31,15 +32,22 @@ func git(args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-func currentRepo() Repo {
+func repoAt(dir string) Repo {
 	var r Repo
-	dir, err := git("rev-parse", "--absolute-git-dir")
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	gitDir, err := gitAt(dir, "rev-parse", "--absolute-git-dir")
 	if err != nil {
 		return r
 	}
-	r.GitDir = dir
-	r.Pin, _ = git("config", "--local", "--get", "persona.pin")
-	out, _ := git("config", "--get-regexp", `^remote\..*\.url$`)
+	r.GitDir = gitDir
+	r.Root, _ = gitAt(dir, "rev-parse", "--show-toplevel")
+	if r.Root == "" {
+		r.Root = gitDir
+	}
+	r.Pin, _ = gitAt(dir, "config", "--local", "--get", "persona.pin")
+	out, _ := gitAt(dir, "config", "--get-regexp", `^remote\..*\.url$`)
 	for _, line := range strings.Split(out, "\n") {
 		key, u, ok := strings.Cut(line, " ")
 		if !ok {
@@ -50,6 +58,8 @@ func currentRepo() Repo {
 	}
 	return r
 }
+
+func currentRepo() Repo { return repoAt("") }
 
 // owner is the owner of origin, or of the first GitHub remote without one.
 func (r Repo) owner() string {
@@ -100,7 +110,7 @@ func (c *Config) resolve(owner string, repo Repo) (*Match, error) {
 			}
 		}
 	}
-	here := repo.GitDir
+	here := repo.Root
 	if here == "" {
 		here, _ = os.Getwd()
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -18,6 +19,55 @@ const (
 func mainGitConfig() string { return filepath.Join(configDir(), "gitconfig") }
 func personaGitConfig(name string) string {
 	return filepath.Join(configDir(), "personas", name+".gitconfig")
+}
+
+func allowedSignersPath(name string) string {
+	return filepath.Join(configDir(), "signers", name)
+}
+
+// writeAllowedSigners makes SSH signatures locally verifiable. For a private
+// key, prefer its unencrypted public half; only ask ssh-keygen when needed.
+func writeAllowedSigners(name string, p *Persona) error {
+	path := allowedSignersPath(name)
+	if !isSSHSigningKey(p.SigningKey) {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	var pub string
+	if strings.HasPrefix(p.SigningKey, "key::") {
+		pub = strings.TrimPrefix(p.SigningKey, "key::")
+	} else if strings.HasPrefix(p.SigningKey, "ssh-") {
+		pub = p.SigningKey
+	} else {
+		keyFile := p.SigningKey
+		pubFile := keyFile
+		if !strings.HasSuffix(pubFile, ".pub") {
+			pubFile += ".pub"
+		}
+		if fileExists(pubFile) {
+			b, err := os.ReadFile(pubFile)
+			if err != nil {
+				return err
+			}
+			pub = string(b)
+		} else if publicOnly(keyFile) {
+			return fmt.Errorf("read public signing key %s", keyFile)
+		} else {
+			out, err := exec.Command("ssh-keygen", "-y", "-P", "", "-f", keyFile).Output()
+			if err != nil {
+				return fmt.Errorf("read public part of signing key %s: add its .pub file (an encrypted private key cannot be read noninteractively)", keyFile)
+			}
+			pub = string(out)
+		}
+	}
+	fields := strings.Fields(pub)
+	if len(fields) < 2 || !strings.HasPrefix(fields[0], "ssh-") {
+		return fmt.Errorf("invalid SSH public signing key for %s", name)
+	}
+	line := fmt.Sprintf("%s namespaces=\"git\" %s %s\n", p.Email, fields[0], fields[1])
+	return writeFile(path, []byte(line), 0o600)
 }
 
 func gitQuote(s string) string {
@@ -101,14 +151,25 @@ func (c *Config) writeGitConfig() error {
 	for _, n := range c.names() {
 		f := personaGitConfig(n)
 		keep[f] = true
-		if err := writeFile(f, []byte(c.Personas[n].gitConfig(signing)), 0o600); err != nil {
+		if err := writeFile(f, []byte(c.Personas[n].gitConfig(n, signing)), 0o600); err != nil {
+			return err
+		}
+		if err := writeAllowedSigners(n, c.Personas[n]); err != nil {
 			return err
 		}
 	}
 	old, _ := filepath.Glob(personaGitConfig("*"))
 	for _, f := range old {
 		if !keep[f] {
-			if err := os.Remove(f); err != nil {
+			if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	oldSigners, _ := filepath.Glob(allowedSignersPath("*"))
+	for _, f := range oldSigners {
+		if c.Personas[strings.TrimSuffix(filepath.Base(f), filepath.Ext(f))] == nil {
+			if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
@@ -119,7 +180,7 @@ func (c *Config) writeGitConfig() error {
 // gitConfig renders one persona. Several can apply to one repository, so once
 // anyone signs, every persona states its signing setup in full; otherwise one
 // persona's key would sign another's commits.
-func (p *Persona) gitConfig(signing bool) string {
+func (p *Persona) gitConfig(personaName string, signing bool) string {
 	name := p.GitName
 	if name == "" {
 		name = p.User
@@ -129,12 +190,16 @@ func (p *Persona) gitConfig(signing bool) string {
 		gitQuote(name), gitQuote(p.Email))
 	if signing {
 		format := "openpgp"
-		if isSSHSigningKey(p.SigningKey) {
+		sshSigning := isSSHSigningKey(p.SigningKey)
+		if sshSigning {
 			format = "ssh"
 		}
+		fmt.Fprintf(&b, "\tsigningKey = %s\n[gpg]\n\tformat = %s\n", gitQuote(p.SigningKey), format)
+		if p.SigningKey == "" || sshSigning {
+			fmt.Fprintf(&b, "[gpg \"ssh\"]\n\tallowedSignersFile = %s\n", gitQuote(allowedSignersPath(personaName)))
+		}
 		on := p.SigningKey != ""
-		fmt.Fprintf(&b, "\tsigningKey = %s\n[gpg]\n\tformat = %s\n[commit]\n\tgpgSign = %t\n[tag]\n\tgpgSign = %t\n",
-			gitQuote(p.SigningKey), format, on, on)
+		fmt.Fprintf(&b, "[commit]\n\tgpgSign = %t\n[tag]\n\tgpgSign = %t\n", on, on)
 	}
 	return b.String()
 }

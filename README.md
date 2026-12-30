@@ -23,7 +23,23 @@ Needs macOS or Linux, git 2.36+ and gh 2.40+.
 gh extension install javlonbek-sharipov/gh-persona
 
 gh auth login    # once per account; answer "No" to "Authenticate Git with your GitHub credentials?"
+```
 
+For guided setup, which discovers your gh accounts, offers your public SSH keys
+for authentication and signing, installs the hooks, and runs diagnostics:
+
+```sh
+gh persona init
+# or, for a non-interactive setup with safe defaults:
+gh persona init --yes --offline
+```
+
+`init` uses `<login>@users.noreply.github.com` for new commit identities. Change
+that with `gh persona edit <name> --email <email>` if you use another email.
+
+To configure each persona explicitly instead:
+
+```sh
 gh persona add personal --user alice --email alice@example.com \
   --ssh-key ~/.ssh/personal --sign
 gh persona add work --user alice-work --email alice@acme.com \
@@ -48,6 +64,19 @@ ssh-add -L                                        # keys the agent offers
 ssh-add -L | grep 'my key name' > ~/.ssh/work.pub
 gh persona edit work --ssh-key ~/.ssh/work.pub --sign
 ```
+
+For SSH signing, gh-persona also generates a per-persona allowed-signers file,
+so `git verify-commit HEAD` can verify signatures locally. Add the same public
+key as a *signing* key on GitHub to get the "Verified" badge.
+
+Check the complete signing setup without changing your repository or branches:
+
+```sh
+gh persona sign-test work
+```
+
+This creates and verifies a temporary signed commit, then deletes it. It works
+with SSH and GPG signing keys.
 
 `ssh` finds the agent through `IdentityAgent` in `~/.ssh/config`. Git ignores
 that file when it signs, so signed commits also need:
@@ -79,6 +108,47 @@ The first match wins:
 
 If nothing matches, the command fails and says how to fix it. `gh persona
 status` shows the choice for the current repository and the reason.
+
+For scripts and editor integrations, `gh persona status --json` returns the
+selected persona, effective commit identity, signing setup, remotes, and
+warnings. `status --verbose` shows the same details for people.
+
+## Everyday commands
+
+Clone and pin in one step, or adopt an existing repository:
+
+```sh
+gh persona clone acme/api                  # choose by owner or other rules
+gh persona clone --as work acme/api        # explicit override
+gh persona adopt --as work ~/code/acme/api # pin an existing repository
+```
+
+The shorthand `acme/api` is cloned over HTTPS; full GitHub HTTPS and SSH URLs
+are supported too. A successful clone is automatically pinned to the selected
+persona. A failed clone is not pinned.
+
+Run a single command with the complete identity of a persona, without changing
+your repository pin or global configuration:
+
+```sh
+gh persona exec personal -- git commit -m "Personal contribution"
+gh persona exec work -- gh pr create
+```
+
+`exec` sets authentication, commit author and committer identity, and signing
+configuration for that process. Unlike `GH_PERSONA=<name>` by itself, it also
+sets the commit email. It overrides an inherited `GH_PERSONA`; an explicitly
+set `GH_TOKEN` still wins in `gh`.
+
+Check every repository below a directory:
+
+```sh
+gh persona doctor --all ~/code
+```
+
+This reports unresolved repositories, conflicting remotes, and wrong commit
+identities without changing them. A nonzero exit status means at least one
+repository needs attention.
 
 ## What it changes
 
