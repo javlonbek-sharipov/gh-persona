@@ -32,14 +32,20 @@ Personas
     --remove-owner, --remove-dir
 
 Repositories
-  status                      which persona applies here, and why
+  status [--json|--verbose]   which persona applies here, and why
   pin <name>                  always use this persona in this repository
   unpin
+  clone [--as <name>] <repo> [dir]
+  adopt [--as <name>] [dir]    pin an existing repository
+  exec <name> -- <cmd> ...     run with a complete persona identity
+  sign-test <name>             sign and verify in a temporary repository
 
 Setup
+  init [--yes] [--offline]    discover gh accounts and set up gh-persona
   install [--shim-dir <dir>]  hook into git and install the gh shim
   uninstall                   undo install; personas are kept
   doctor [--offline]          find configuration problems
+  doctor --all [dir]          check every repository under dir
 
 Order: GH_PERSONA, pin, owner, directory, default. If nothing matches, the
 command fails instead of using the wrong account.
@@ -98,7 +104,17 @@ func run(args []string) error {
 	case "default":
 		return cmdDefault(c, args)
 	case "status":
-		return cmdStatus(c)
+		return cmdStatus(c, args)
+	case "clone":
+		return cmdClone(c, args)
+	case "adopt":
+		return cmdAdopt(c, args)
+	case "exec":
+		return cmdExec(c, args)
+	case "sign-test":
+		return cmdSignTest(c, args)
+	case "init":
+		return cmdInit(c, args)
 	case "pin":
 		return cmdPin(c, args)
 	case "unpin":
@@ -300,17 +316,29 @@ func cmdPin(c *Config, args []string) error {
 	if len(args) != 1 || c.Personas[args[0]] == nil {
 		return errors.New("name an existing persona; see: gh persona list")
 	}
-	if err := cmdUnpin(); err != nil {
-		return err
-	}
-	if _, err := git("config", "--local", "persona.pin", args[0]); err != nil {
-		return err
-	}
-	if _, err := git("config", "--local", "--add", "include.path", personaGitConfig(args[0])); err != nil {
+	if err := pinRepoAt(args[0], ""); err != nil {
 		return err
 	}
 	fmt.Printf("This repository now uses %s\n", args[0])
 	return nil
+}
+
+func pinRepoAt(name, dir string) error {
+	repo := repoAt(dir)
+	if repo.GitDir == "" {
+		return errors.New("not in a git repository")
+	}
+	if repo.Pin != "" {
+		if _, err := gitAt(dir, "config", "--local", "--unset-all", "persona.pin"); err != nil {
+			return err
+		}
+		_, _ = gitAt(dir, "config", "--local", "--fixed-value", "--unset-all", "include.path", personaGitConfig(repo.Pin))
+	}
+	if _, err := gitAt(dir, "config", "--local", "persona.pin", name); err != nil {
+		return err
+	}
+	_, err := gitAt(dir, "config", "--local", "--add", "include.path", personaGitConfig(name))
+	return err
 }
 
 func cmdUnpin() error {
@@ -326,59 +354,6 @@ func cmdUnpin() error {
 	}
 	// Fails harmlessly when the include was already removed by hand.
 	_, _ = git("config", "--local", "--fixed-value", "--unset-all", "include.path", personaGitConfig(repo.Pin))
-	return nil
-}
-
-// identityProblem compares what git would commit with to the resolved persona.
-func identityProblem(m *Match) string {
-	email, _ := git("config", "user.email")
-	if email == m.Email {
-		return ""
-	}
-	if email == "" {
-		email = "no email"
-	}
-	return fmt.Sprintf("git would commit with %s, not %s; fix with: gh persona pin %s", email, m.Email, m.Name)
-}
-
-func cmdStatus(c *Config) error {
-	repo := currentRepo()
-	m, err := c.resolve(repo.owner(), repo)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("persona  %s (%s)\naccount  %s\n", m.Name, m.Reason, m.User)
-	if repo.GitDir == "" {
-		// Git applies directory rules only inside a repository, so asking it
-		// here would wrongly report that there is no identity.
-		fmt.Printf("commits  %s (in repositories created here)\n", m.Email)
-		if !installed() {
-			fmt.Println("warning: not installed yet; run: gh persona install")
-		}
-		return nil
-	}
-	email, _ := git("config", "user.email")
-	fmt.Printf("commits  %s", email)
-	if s, _ := git("config", "--type=bool", "commit.gpgSign"); s == "true" {
-		fmt.Print(", signed")
-	}
-	fmt.Println()
-	for _, r := range repo.Remotes {
-		who := "not on github.com"
-		if r.Owner != "" {
-			if rm, err := c.resolve(r.Owner, repo); err == nil {
-				who = rm.Name
-			} else {
-				who = "no persona"
-			}
-		}
-		fmt.Printf("remote   %s -> %s\n", r.Name, who)
-	}
-	if !installed() {
-		fmt.Println("warning: not installed yet; run: gh persona install")
-	} else if s := identityProblem(m); s != "" {
-		fmt.Println("warning:", s)
-	}
 	return nil
 }
 

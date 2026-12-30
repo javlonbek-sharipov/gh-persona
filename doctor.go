@@ -3,9 +3,12 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -14,8 +17,23 @@ var sshHiRe = regexp.MustCompile(`Hi ([^!/]+)[!/]`)
 func cmdDoctor(c *Config, args []string) error {
 	f := newFlags("doctor")
 	offline := f.Bool("offline", false, "")
+	all := f.Bool("all", false, "")
 	if err := f.Parse(args); err != nil {
 		return err
+	}
+	if f.NArg() > 1 || f.NArg() == 1 && !*all {
+		return errors.New("usage: gh persona doctor [--offline] [--all [directory]]")
+	}
+	if *all {
+		root := "."
+		if f.NArg() == 1 {
+			root = f.Arg(0)
+		}
+		dir, err := absPath(root)
+		if err != nil {
+			return err
+		}
+		return doctorAll(c, dir)
 	}
 	bad := 0
 	ok := func(format string, a ...any) { fmt.Printf("ok    "+format+"\n", a...) }
@@ -87,6 +105,75 @@ func cmdDoctor(c *Config, args []string) error {
 	}
 	if bad > 0 {
 		return fmt.Errorf("%d problem(s) found", bad)
+	}
+	return nil
+}
+
+func doctorAll(c *Config, root string) error {
+	if st, err := os.Stat(root); err != nil || !st.IsDir() {
+		return fmt.Errorf("scan root %s is not a directory", root)
+	}
+	var repos []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // unreadable directories are not repository diagnostics
+		}
+		if !d.IsDir() || path == root {
+			return nil
+		}
+		name := d.Name()
+		if name == "node_modules" || name == "vendor" || name == ".cache" || strings.HasPrefix(name, ".") && name != ".git" {
+			return filepath.SkipDir
+		}
+		if name != ".git" {
+			return nil
+		}
+		repos = append(repos, filepath.Dir(path))
+		return filepath.SkipDir
+	})
+	if err != nil {
+		return err
+	}
+	sort.Strings(repos)
+	if len(repos) == 0 {
+		fmt.Printf("No repositories found under %s.\n", root)
+		return nil
+	}
+	bad := 0
+	for _, path := range repos {
+		repo := repoAt(path)
+		if repo.GitDir == "" {
+			continue
+		}
+		m, err := c.resolve(repo.owner(), repo)
+		if err != nil {
+			bad++
+			fmt.Printf("FAIL  %s: %s\n", path, strings.SplitN(err.Error(), "\n", 2)[0])
+			continue
+		}
+		email, _ := gitAt(path, "config", "user.email")
+		var warnings []string
+		for _, remote := range repo.Remotes {
+			if remote.Owner == "" {
+				continue
+			}
+			if rm, err := c.resolve(remote.Owner, repo); err == nil && rm.Name != m.Name {
+				warnings = append(warnings, fmt.Sprintf("remote %s belongs to %s", remote.Name, rm.Name))
+			}
+		}
+		if s := identityProblemForEmail(email, m); s != "" {
+			bad++
+			fmt.Printf("FAIL  %s: %s (%s)\n", path, s, m.Name)
+		} else {
+			fmt.Printf("ok    %s: %s (%s)\n", path, m.Name, m.Reason)
+		}
+		for _, warning := range warnings {
+			fmt.Printf("warn  %s: %s\n", path, warning)
+		}
+	}
+	fmt.Printf("Checked %d repositories under %s.\n", len(repos), root)
+	if bad > 0 {
+		return fmt.Errorf("%d repository problem(s) found", bad)
 	}
 	return nil
 }

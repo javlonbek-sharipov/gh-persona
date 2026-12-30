@@ -41,9 +41,13 @@ func realGH() (string, error) {
 }
 
 func envWithout(keys ...string) []string {
+	return envRemove(os.Environ(), keys...)
+}
+
+func envRemove(env []string, keys ...string) []string {
 	var out []string
 next:
-	for _, kv := range os.Environ() {
+	for _, kv := range env {
 		for _, k := range keys {
 			if strings.HasPrefix(kv, k+"=") {
 				continue next
@@ -52,6 +56,12 @@ next:
 		out = append(out, kv)
 	}
 	return out
+}
+
+// envSet replaces a variable instead of appending a duplicate: on Unix, an
+// inherited duplicate may take precedence over the value we intend to set.
+func envSet(env []string, key, value string) []string {
+	return append(envRemove(env, key), key+"="+value)
 }
 
 func (p *Persona) token() (string, error) {
